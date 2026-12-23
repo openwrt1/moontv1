@@ -1,4 +1,4 @@
-﻿/* eslint-disable no-console */
+/* eslint-disable no-console */
 import { API_CONFIG, ApiSite, getConfig } from '@/lib/config';
 import { SearchResult } from '@/lib/types';
 import { cleanHtmlTags } from '@/lib/utils';
@@ -19,6 +19,31 @@ interface ApiSearchItem {
 interface SearchLogContext {
   requestId?: string;
   originalQuery?: string;
+  signal?: AbortSignal;
+}
+
+const SEARCH_FIRST_PAGE_TIMEOUT_MS = 6000;
+const SEARCH_EXTRA_PAGE_TIMEOUT_MS = 4000;
+
+function createTimeoutSignal(ms: number, parentSignal?: AbortSignal) {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+
+  const timeoutId = setTimeout(() => controller.abort(), ms);
+  const cleanup = () => {
+    clearTimeout(timeoutId);
+    parentSignal?.removeEventListener('abort', onParentAbort);
+  };
+
+  return { signal: controller.signal, cleanup };
 }
 
 function getResponsePreview(text: string, maxLength = 300): string {
@@ -42,16 +67,21 @@ export async function searchFromApi(
       apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(query);
     const apiName = apiSite.name;
 
-    // 添加超时处理
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    // 添加超时处理（同时响应全局搜索取消信号）
+    const { signal, cleanup } = createTimeoutSignal(
+      SEARCH_FIRST_PAGE_TIMEOUT_MS,
+      context?.signal
+    );
 
-    const response = await fetch(apiUrl, {
-      headers: API_CONFIG.search.headers,
-      signal: controller.signal,
-    });
-
-    clearTimeout(timeoutId);
+    let response: Response;
+    try {
+      response = await fetch(apiUrl, {
+        headers: API_CONFIG.search.headers,
+        signal,
+      });
+    } finally {
+      cleanup();
+    }
 
     if (!response.ok) {
       const bodyText = await response.text().catch(() => '');
@@ -173,8 +203,8 @@ export async function searchFromApi(
     // 确定需要获取的额外页数
     const pagesToFetch = Math.min(pageCount - 1, MAX_SEARCH_PAGES - 1);
 
-    // 如果有额外页数，获取更多页的结果
-    if (pagesToFetch > 0) {
+    // 如果有额外页数，且全局未超时取消，获取更多页的结果
+    if (pagesToFetch > 0 && !context?.signal?.aborted) {
       const additionalPagePromises = [];
 
       for (let page = 2; page <= pagesToFetch + 1; page++) {
@@ -185,19 +215,13 @@ export async function searchFromApi(
             .replace('{page}', page.toString());
 
         const pagePromise = (async () => {
+          const { signal: pageSignal, cleanup: cleanupPage } =
+            createTimeoutSignal(SEARCH_EXTRA_PAGE_TIMEOUT_MS, context?.signal);
           try {
-            const pageController = new AbortController();
-            const pageTimeoutId = setTimeout(
-              () => pageController.abort(),
-              15000
-            );
-
             const pageResponse = await fetch(pageUrl, {
               headers: API_CONFIG.search.headers,
-              signal: pageController.signal,
+              signal: pageSignal,
             });
-
-            clearTimeout(pageTimeoutId);
 
             if (!pageResponse.ok) return [];
 
@@ -259,6 +283,8 @@ export async function searchFromApi(
             });
           } catch (error) {
             return [];
+          } finally {
+            cleanupPage();
           }
         })();
 
@@ -284,7 +310,11 @@ export async function searchFromApi(
     const prefix = context?.requestId
       ? `[Downstream][${context.requestId}]`
       : '[Downstream]';
-    console.error(`${prefix} 🚫 源 [${apiSite.name}] 发生错误:`, error);
+    if (error instanceof Error && error.name === 'AbortError') {
+      console.warn(`${prefix} ⏱️ 源 [${apiSite.name}] 请求超时或已取消`);
+    } else {
+      console.error(`${prefix} 🚫 源 [${apiSite.name}] 发生错误:`, error);
+    }
     return [];
   }
 }
